@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>KRL Komuter — MRI ↔ PLM</title>
+
+  <!-- Konfigurasi PWA -->
+  <meta name="theme-color" content="#0b3d91" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+
+  <!-- Bootstrap 5 -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+
+  <style>
+    body {
+      background-color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #0f172a;
+      padding-bottom: 40px;
+    }
+    .app-header {
+      background-color: #0b3d91;
+      color: #ffffff;
+    }
+    .route-card {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-left: 5px solid #0b3d91;
+    }
+    .route-card.primary-trip {
+      border-left-color: #f37021;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+    }
+    .badge-line-cikarang {
+      background-color: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+    .badge-line-rangkas {
+      background-color: #f0fdf4;
+      color: #15803d;
+      border: 1px solid #bbf7d0;
+    }
+    .transit-divider {
+      border-left: 2px dashed #94a3b8;
+      margin-left: 10px;
+      padding-left: 16px;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Header & Pengalih Rute -->
+  <header class="app-header px-3 py-3 sticky-top shadow-sm">
+    <div class="mx-auto" style="max-width: 540px;">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <span class="small text-uppercase fw-bold opacity-75" style="letter-spacing: 0.05em;">
+          Komuter Harian
+        </span>
+        <div class="d-flex align-items-center gap-2">
+          <span id="clockBadge" class="badge bg-white text-dark rounded-0 font-monospace px-2 py-1">--:--</span>
+          <button id="btnRefresh" class="btn btn-sm btn-outline-light rounded-0 px-2 py-1" title="Muat Ulang Jadwal">
+            ↻
+          </button>
+        </div>
+      </div>
+
+      <div class="d-flex justify-content-between align-items-center gap-2">
+        <div>
+          <h5 id="routeTitle" class="fw-bold mb-0">Palmerah → Manggarai</h5>
+          <div id="routeSubtitle" class="small opacity-75">Transit Stasiun Tanah Abang (THB)</div>
+        </div>
+        <button id="btnSwap" class="btn btn-warning fw-bold rounded-0 px-3 py-2 text-dark">
+          ⇄ Tukar
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Konten Utama -->
+  <main class="mx-auto px-3 pt-3" style="max-width: 540px;">
+
+    <!-- Pengaturan Buffer Transit -->
+    <div class="bg-white border border-secondary-subtle px-3 py-2 mb-3 d-flex justify-content-between align-items-center">
+      <span class="small text-secondary">Jeda jalan pindah peron THB:</span>
+      <select id="transitBuffer" class="form-select form-select-sm rounded-0 w-auto fw-semibold">
+        <option value="3">3 menit (Cepat)</option>
+        <option value="4" selected>4 menit (Normal)</option>
+        <option value="6">6 menit (Santai)</option>
+      </select>
+    </div>
+
+    <!-- Status / Info API -->
+    <div id="statusBanner" class="alert alert-light border border-secondary-subtle rounded-0 small py-2 px-3 mb-3 d-none"></div>
+
+    <!-- Daftar Rute Sambungan -->
+    <div id="tripContainer" class="d-flex flex-column gap-3">
+      <div class="text-center text-muted py-5">Memuat jadwal kereta...</div>
+    </div>
+
+  </main>
+
+  <script>
+    const API_BASE = 'https://api.comuline.com/v1/schedule';
+    const STATIONS = ['MRI', 'THB', 'PLM'];
+
+    const STATION_NAMES = {
+      MRI: 'Manggarai',
+      THB: 'Tanah Abang',
+      PLM: 'Palmerah',
+      KPB: 'Kampung Bandan',
+      AK: 'Angke',
+      DU: 'Duri',
+      BKS: 'Bekasi',
+      CKR: 'Cikarang',
+      JNG: 'Jatinegara',
+      SRP: 'Serpong',
+      PRP: 'Parung Panjang',
+      TGS: 'Tigaraksa',
+      MJ: 'Maja',
+      RK: 'Rangkasbitung',
+      KBY: 'Kebayoran',
+      PDJ: 'Pondok Ranji',
+      SDM: 'Sudimara'
+    };
+
+    function getStationName(code) {
+      if (!code) return '-';
+      const upper = code.toUpperCase();
+      return STATION_NAMES[upper] ? `${STATION_NAMES[upper]} (${upper})` : upper;
+    }
+
+    // Otomatis pilih arah: pagi (04:00 - 12:59) berangkat ke kantor, selebihnya pulang
+    const currentHour = new Date().getHours();
+    let direction = (currentHour >= 4 && currentHour < 13) ? 'PLM_TO_MRI' : 'MRI_TO_PLM';
+
+    let schedules = { MRI: [], THB: [], PLM: [] };
+
+    // Parse waktu baik dari ISO timestamp ("2024-11-13T03:58:00.000Z") maupun "HH:MM:SS"
+    function parseDepartsAt(raw) {
+      if (!raw) return null;
+
+      if (/^\d{1,2}:\d{2}/.test(raw)) {
+        const [h, m] = raw.split(':').map(Number);
+        return {
+          totalMin: h * 60 + m,
+          formatted: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+        };
+      }
+
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Jakarta',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false
+        }).formatToParts(d);
+        const h = Number(parts.find(p => p.type === 'hour').value);
+        const m = Number(parts.find(p => p.type === 'minute').value);
+        return {
+          totalMin: h * 60 + m,
+          formatted: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+        };
+      }
+
+      return null;
+    }
+
+    function nowMinutes() {
+      const now = new Date();
+      return now.getHours() * 60 + now.getMinutes();
+    }
+
+    function updateClock() {
+      const now = new Date();
+      document.getElementById('clockBadge').textContent = now.toTimeString().slice(0, 5);
+    }
+
+    // Ambil jadwal dari Comuline API dengan cache lokal
+    async function loadAllSchedules(forceRefresh = false) {
+      const todayKey = 'krl_v2_cache_' + new Date().toISOString().slice(0, 10);
+      const banner = document.getElementById('statusBanner');
+
+      if (!forceRefresh) {
+        const cached = localStorage.getItem(todayKey);
+        if (cached) {
+          schedules = JSON.parse(cached);
+          renderTrips();
+          return;
+        }
+      }
+
+      banner.className = 'alert alert-light border border-secondary-subtle rounded-0 small py-2 px-3 mb-3';
+      banner.classList.remove('d-none');
+      banner.textContent = 'Mengambil jadwal kereta...';
+
+      try {
+        const results = await Promise.all(
+          STATIONS.map(async (st) => {
+            const res = await fetch(`${API_BASE}/${st}`);
+            if (!res.ok) throw new Error(`HTTP ${res.status} saat memuat ${st}`);
+            const json = await res.json();
+            return Array.isArray(json) ? json : (json.data || []);
+          })
+        );
+
+        schedules.MRI = results[0];
+        schedules.THB = results[1];
+        schedules.PLM = results[2];
+
+        localStorage.setItem(todayKey, JSON.stringify(schedules));
+        banner.classList.add('d-none');
+      } catch (err) {
+        banner.className = 'alert alert-warning rounded-0 small py-2 px-3 mb-3';
+        banner.classList.remove('d-none');
+        banner.textContent = 'Gagal terhubung ke server jadwal (' + err.message + ').';
+      }
+
+      renderTrips();
+    }
+
+    // Penyaring kereta valid sesuai struktur field Comuline (line, route, station_destination_id)
+    function filterValidTrains(list, legType) {
+      return list.filter((item) => {
+        const destId = (item.station_destination_id || '').toUpperCase();
+        const route = (item.route || '').toUpperCase().replace(/\s+/g, '');
+        const line = (item.line || '').toUpperCase();
+
+        if (legType === 'PLM_TO_THB') {
+          // Dari Palmerah menuju Tanah Abang (bukan arah Serpong/Rangkasbitung)
+          return destId === 'THB' || route.endsWith('-TANAHABANG');
+        }
+
+        if (legType === 'THB_TO_MRI') {
+          // Lin Cikarang dari Tanah Abang menuju Manggarai / Bekasi / Cikarang
+          const isCikarang = line.includes('CIKARANG');
+          const toEast = ['MRI', 'BKS', 'CKR', 'JNG', 'TLM'].includes(destId) ||
+                         route.includes('BEKASI') || route.includes('CIKARANG') ||
+                         route.endsWith('-MANGGARAI');
+          return isCikarang && toEast;
+        }
+
+        if (legType === 'MRI_TO_THB') {
+          // Lin Cikarang dari Manggarai lewat Tanah Abang (bukan Pasar Senen)
+          const isCikarang = line.includes('CIKARANG');
+          const viaThb = ['KPB', 'AK', 'DU', 'THB'].includes(destId) ||
+                         route.includes('KAMPUNGBANDAN') || route.includes('ANGKE') ||
+                         route.includes('TANAHABANG');
+          const notSenen = !route.includes('PASARSENEN') && !route.includes('KEMAYORAN');
+          return isCikarang && viaThb && notSenen;
+        }
+
+        if (legType === 'THB_TO_PLM') {
+          // Lin Rangkasbitung dari Tanah Abang ke arah Serpong / Parung Panjang / Rangkasbitung
+          return line.includes('RANGKAS') && destId !== 'THB';
+        }
+
+        return false;
+      });
+    }
+
+    // Pencocok kereta pertama & sambungan di Tanah Abang
+    function renderTrips() {
+      const container = document.getElementById('tripContainer');
+      const bufferMin = parseInt(document.getElementById('transitBuffer').value, 10);
+      const nowMin = nowMinutes();
+
+      const isToOffice = direction === 'PLM_TO_MRI';
+      document.getElementById('routeTitle').textContent = isToOffice
+        ? 'Palmerah → Manggarai'
+        : 'Manggarai → Palmerah';
+
+      const leg1Raw = isToOffice
+        ? filterValidTrains(schedules.PLM, 'PLM_TO_THB')
+        : filterValidTrains(schedules.MRI, 'MRI_TO_THB');
+
+      const leg2Raw = isToOffice
+        ? filterValidTrains(schedules.THB, 'THB_TO_MRI')
+        : filterValidTrains(schedules.THB, 'THB_TO_PLM');
+
+      const upcomingLeg1 = leg1Raw
+        .map(t => ({ ...t, parsedDep: parseDepartsAt(t.departs_at) }))
+        .filter(t => t.parsedDep !== null && t.parsedDep.totalMin >= nowMin - 2)
+        .sort((a, b) => a.parsedDep.totalMin - b.parsedDep.totalMin)
+        .slice(0, 5);
+
+      const leg2Sorted = leg2Raw
+        .map(t => ({ ...t, parsedDep: parseDepartsAt(t.departs_at) }))
+        .filter(t => t.parsedDep !== null)
+        .sort((a, b) => a.parsedDep.totalMin - b.parsedDep.totalMin);
+
+      if (upcomingLeg1.length === 0) {
+        container.innerHTML = `
+          <div class="bg-white border border-secondary-subtle p-4 text-center text-muted">
+            Tidak ada jadwal kereta tersisa hari ini untuk arah ini.
+          </div>`;
+        return;
+      }
+
+      container.innerHTML = upcomingLeg1.map((t1, idx) => {
+        const dep1 = t1.parsedDep;
+
+        // Cocokkan train_id yang sama di jadwal stasiun Tanah Abang
+        const matchAtThb = schedules.THB.find(thb => thb.train_id === t1.train_id);
+        const parsedThb = matchAtThb ? parseDepartsAt(matchAtThb.arrives_at || matchAtThb.departs_at) : null;
+
+        const estTravel = isToOffice ? 6 : 13;
+        const arriveThbMin = parsedThb ? parsedThb.totalMin : (dep1.totalMin + estTravel);
+        const arriveThbStr = parsedThb
+          ? parsedThb.formatted
+          : `${String(Math.floor(arriveThbMin / 60) % 24).padStart(2, '0')}:${String(arriveThbMin % 60).padStart(2, '0')}`;
+
+        // Cari kereta sambungan pertama setelah tiba + jeda jalan kaki
+        const connectingTrain = leg2Sorted.find(t2 => t2.parsedDep.totalMin >= arriveThbMin + bufferMin);
+        const waitAtOrigin = dep1.totalMin - nowMin;
+        const waitBadge = waitAtOrigin <= 0
+          ? '<span class="badge bg-danger rounded-0">Segera / Baru Berangkat</span>'
+          : `<span class="badge bg-dark rounded-0">${waitAtOrigin} mnt lagi</span>`;
+
+        const transitWait = connectingTrain ? (connectingTrain.parsedDep.totalMin - arriveThbMin) : null;
+
+        return `
+          <div class="route-card p-3 ${idx === 0 ? 'primary-trip' : ''}">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="small fw-bold text-uppercase text-secondary">
+                ${idx === 0 ? '★ Rekomendasi Terdekat' : `Opsi #${idx + 1}`}
+              </span>
+              ${waitBadge}
+            </div>
+
+            <!-- Kereta Pertama -->
+            <div class="d-flex justify-content-between align-items-start">
+              <div>
+                <div class="fs-4 fw-bold font-monospace lh-1 mb-1">${dep1.formatted}</div>
+                <div class="small fw-semibold">
+                  ${isToOffice ? 'Palmerah (PLM)' : 'Manggarai (MRI)'} → Tujuan ${getStationName(t1.station_destination_id)}
+                </div>
+                <span class="badge ${isToOffice ? 'badge-line-rangkas' : 'badge-line-cikarang'} rounded-0 mt-1">
+                  KA ${t1.train_id}
+                </span>
+              </div>
+              <div class="text-end small text-muted">
+                Tiba THB<br><strong class="text-dark font-monospace">${arriveThbStr}</strong>
+              </div>
+            </div>
+
+            <!-- Info Transit -->
+            <div class="transit-divider my-2 py-1 small text-secondary">
+              ${connectingTrain
+                ? `Transit <strong>${transitWait} menit</strong> di Tanah Abang`
+                : 'Tidak ada kereta sambungan tersisa malam ini'}
+            </div>
+
+            <!-- Kereta Kedua (Sambungan) -->
+            ${connectingTrain ? `
+              <div class="d-flex justify-content-between align-items-center bg-light border border-secondary-subtle px-3 py-2">
+                <div>
+                  <div class="small text-muted">Sambungan dari Tanah Abang</div>
+                  <div class="fw-bold">
+                    <span class="font-monospace fs-5 me-1">${connectingTrain.parsedDep.formatted}</span>
+                    <span class="small fw-normal">→ ${getStationName(connectingTrain.station_destination_id)}</span>
+                  </div>
+                </div>
+                <span class="badge ${isToOffice ? 'badge-line-cikarang' : 'badge-line-rangkas'} rounded-0">
+                  KA ${connectingTrain.train_id}
+                </span>
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    // Event Listener
+    document.getElementById('btnSwap').addEventListener('click', () => {
+      direction = direction === 'MRI_TO_PLM' ? 'PLM_TO_MRI' : 'MRI_TO_PLM';
+      renderTrips();
+    });
+
+    document.getElementById('transitBuffer').addEventListener('change', renderTrips);
+    document.getElementById('btnRefresh').addEventListener('click', () => loadAllSchedules(true));
+
+    // Inisialisasi
+    updateClock();
+    setInterval(() => {
+      updateClock();
+      renderTrips();
+    }, 30000);
+
+    loadAllSchedules();
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js');
+    }
+  </script>
+</body>
+</html>
